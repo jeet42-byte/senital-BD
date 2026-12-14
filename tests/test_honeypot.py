@@ -8,7 +8,7 @@ from sentinel.db import session_scope
 from sentinel.honeypot.cowrie import DailyStats, indicators_from_sessions, sessions_from_lines
 from sentinel.honeypot.ship import read_new_lines, ship
 from sentinel.models import FeedRun, HoneypotDaily, Indicator
-from tests.conftest import FIXTURES, fixture_text
+from tests.conftest import FIXTURES, NOW, fixture_text
 
 LINES = fixture_text("cowrie.json").splitlines()
 
@@ -70,7 +70,7 @@ def test_ship_writes_indicators_stats_and_run(tmp_path):
     shutil.copy(FIXTURES / "cowrie.json", log_dir / "cowrie.json")
     state = tmp_path / "state.json"
 
-    run = ship(log_dir, state)
+    run = ship(log_dir, state, now=NOW)
     assert run.ok and run.created == 5  # 3 attacker IPs, 1 download URL, 1 file hash
     with session_scope() as db:
         ip = db.scalar(select(Indicator).where(Indicator.value == "103.4.145.10"))
@@ -79,7 +79,7 @@ def test_ship_writes_indicators_stats_and_run(tmp_path):
         assert db.scalar(select(HoneypotDaily).where(HoneypotDaily.kind == "password",
                                                      HoneypotDaily.value == "123456")).count == 1
 
-    again = ship(log_dir, state)  # nothing new: no double counting
+    again = ship(log_dir, state, now=NOW)  # nothing new: no double counting
     assert again.created == 0 and again.updated == 0
     with session_scope() as db:
         assert db.scalar(select(HoneypotDaily).where(HoneypotDaily.kind == "session")).count == 4

@@ -96,20 +96,20 @@ def link_sessions(db, sessions) -> int:
     return created
 
 
-def ship(log_dir: Path, state_file: Path) -> FeedRun:
+def ship(log_dir: Path, state_file: Path, now: datetime | None = None) -> FeedRun:
     from sentinel.ingest import ingest_raw, rescore
 
     lines, new_state = read_new_lines(log_dir, state_file)
     sessions = sessions_from_lines(lines)
     raws = indicators_from_sessions(sessions)
-    started = datetime.now(timezone.utc)
+    started = now or datetime.now(timezone.utc)
     # The feed collector may insert the same attacker IP at the same moment;
     # on a unique-constraint clash, re-read and try again.
     for attempt in range(1, 4):
         try:
             with session_scope() as db:
                 run = FeedRun(source=SOURCE, started_at=started)
-                stats = ingest_raw(db, SOURCE, raws)
+                stats = ingest_raw(db, SOURCE, raws, now=now)
                 write_stats(db, DailyStats().add(sessions))
                 link_sessions(db, sessions)
                 run.fetched, run.rejected = stats.fetched, stats.rejected

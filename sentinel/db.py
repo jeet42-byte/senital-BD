@@ -6,6 +6,9 @@ engine is created lazily so tests can point it at a temporary database.
 
 from __future__ import annotations
 
+import ipaddress
+import logging
+import socket
 from collections.abc import Iterator
 from contextlib import contextmanager
 
@@ -14,6 +17,8 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from sentinel.config import get_settings
+
+logger = logging.getLogger(__name__)
 
 
 class Base(DeclarativeBase):
@@ -32,6 +37,40 @@ def _with_driver(url: str) -> str:
     return url
 
 
+def _prefer_ipv4(cparams: dict[str, object]) -> None:
+    """Resolve host to an IPv4 ``hostaddr`` when an A record exists.
+
+    GitHub-hosted runners lack outbound IPv6 connectivity, so connecting to a
+    database host via an AAAA record fails with ENETUNREACH. Setting ``hostaddr``
+    forces IPv4 while keeping ``host`` intact for TLS SNI and verification.
+    """
+    if cparams.get("hostaddr"):
+        return
+    host = cparams.get("host")
+    if not isinstance(host, str) or not host or host == "localhost" or host.startswith("/") or "," in host:
+        return
+    stripped = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    try:
+        ipaddress.ip_address(stripped)
+        return
+    except ValueError:
+        pass
+
+    raw_port = cparams.get("port") or 5432
+    try:
+        port = int(str(raw_port))
+    except ValueError:
+        port = 5432
+
+    try:
+        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+    except OSError:
+        logger.warning("Database host has no IPv4 (A) record; using default DNS resolution.")
+        return
+    if infos:
+        cparams["hostaddr"] = infos[0][4][0]
+
+
 def init_db(url: str | None = None) -> Engine:
     """Create the engine (once, or again when given a new URL) and the tables."""
     global _engine, _SessionLocal
@@ -42,6 +81,8 @@ def init_db(url: str | None = None) -> Engine:
         if url.startswith("sqlite"):
             # PostgreSQL enforces ON DELETE CASCADE; SQLite only when asked.
             event.listen(_engine, "connect", lambda conn, _: conn.execute("PRAGMA foreign_keys=ON"))
+        else:
+            event.listen(_engine, "do_connect", lambda _d, _r, _a, cparams: _prefer_ipv4(cparams))
         _SessionLocal = sessionmaker(bind=_engine, expire_on_commit=False)
 
     from sentinel import models  # noqa: F401  registers the tables

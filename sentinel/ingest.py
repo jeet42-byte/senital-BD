@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -112,60 +112,117 @@ def ingest_raw(
     merged = _merge(raws, now, stats)
     existing = _load_existing(session, list(merged))
 
+    indicator_updates: list[dict[str, object]] = []
+    sighting_updates: list[dict[str, object]] = []
+
     for key, raw in merged.items():
         kind, value = key
         indicator = existing.get(key)
-        if indicator is None:
-            indicator = Indicator(
-                type=kind, value=value, first_seen=raw.first_seen, last_seen=raw.last_seen,
-                tags=[], bd_reasons=[],
-            )
-            session.add(indicator)
-            stats.created += 1
-        else:
-            indicator.first_seen = min(as_utc(indicator.first_seen), raw.first_seen)
-            indicator.last_seen = max(as_utc(indicator.last_seen), raw.last_seen)
-            stats.updated += 1
-
-        indicator.tags = sorted(set(indicator.tags or []) | set(raw.tags))
-        indicator.threat_type = indicator.threat_type or _clip(raw.threat_type, 64)
-        indicator.malware = indicator.malware or _clip(raw.malware, 128)
+        tags = sorted(set((indicator.tags if indicator else None) or []) | set(raw.tags))
+        threat_type = (indicator.threat_type if indicator else None) or _clip(raw.threat_type, 64)
+        malware = (indicator.malware if indicator else None) or _clip(raw.malware, 128)
         reasons = (
-            set(indicator.bd_reasons or [])
+            set((indicator.bd_reasons if indicator else None) or [])
             | set(bd_reasons(kind, value, raw.country))
             | set(raw.extra_reasons)
         )
-        indicator.bd_reasons = sorted(reasons)
-        indicator.bd_relevant = bool(reasons)
+        bd_reasons_list = sorted(reasons)
+        bd_relevant = bool(reasons)
 
-        sighting = next((s for s in indicator.sightings if s.source == source), None)
-        if sighting is None:
+        if indicator is None:
+            indicator = Indicator(
+                type=kind, value=value, first_seen=raw.first_seen, last_seen=raw.last_seen,
+                tags=tags, threat_type=threat_type, malware=malware,
+                bd_reasons=bd_reasons_list, bd_relevant=bd_relevant,
+            )
             indicator.sightings.append(
                 Sighting(
                     source=source, first_seen=raw.first_seen, last_seen=raw.last_seen,
                     confidence=raw.confidence, reference=raw.reference, note=raw.note,
                 )
             )
-        else:
-            sighting.first_seen = min(as_utc(sighting.first_seen), raw.first_seen)
-            sighting.last_seen = max(as_utc(sighting.last_seen), raw.last_seen)
-            sighting.confidence = raw.confidence if raw.confidence is not None else sighting.confidence
-            sighting.reference = raw.reference or sighting.reference
-            sighting.note = raw.note or sighting.note
+            rescore(indicator, now)
+            session.add(indicator)
+            stats.created += 1
+            continue
 
-        rescore(indicator, now)
+        # Update existing rows with a fixed column set so SQLAlchemy batches
+        # them via executemany instead of flushing per-row column subsets.
+        stats.updated += 1
+        first_seen = min(as_utc(indicator.first_seen), raw.first_seen)
+        last_seen = max(as_utc(indicator.last_seen), raw.last_seen)
+
+        sighting = next((s for s in indicator.sightings if s.source == source), None)
+        if sighting is None:
+            session.add(
+                Sighting(
+                    indicator_id=indicator.id,
+                    source=source, first_seen=raw.first_seen, last_seen=raw.last_seen,
+                    confidence=raw.confidence, reference=raw.reference, note=raw.note,
+                )
+            )
+            evidence = [Evidence(s.source, s.confidence) for s in indicator.sightings]
+            evidence.append(Evidence(source, raw.confidence))
+        else:
+            s_confidence = raw.confidence if raw.confidence is not None else sighting.confidence
+            sighting_updates.append(
+                {
+                    "id": sighting.id,
+                    "first_seen": min(as_utc(sighting.first_seen), raw.first_seen),
+                    "last_seen": max(as_utc(sighting.last_seen), raw.last_seen),
+                    "confidence": s_confidence,
+                    "reference": raw.reference or sighting.reference,
+                    "note": raw.note or sighting.note,
+                }
+            )
+            evidence = [
+                Evidence(s.source, s_confidence if s is sighting else s.confidence)
+                for s in indicator.sightings
+            ]
+
+        new_score = compute_score(indicator.type, evidence, last_seen, bd_relevant, now)
+        indicator_updates.append(
+            {
+                "id": indicator.id,
+                "first_seen": first_seen,
+                "last_seen": last_seen,
+                "tags": tags,
+                "threat_type": threat_type,
+                "malware": malware,
+                "bd_reasons": bd_reasons_list,
+                "bd_relevant": bd_relevant,
+                "score": new_score,
+                "severity": severity(new_score),
+            }
+        )
 
     session.flush()
+    if sighting_updates:
+        session.execute(update(Sighting), sighting_updates)
+    if indicator_updates:
+        session.execute(update(Indicator), indicator_updates)
+    if sighting_updates or indicator_updates:
+        session.expire_all()
     return stats
 
 
 def rescore_all(session: Session, now: datetime | None = None) -> int:
     """Re-apply decay to every indicator, so stale ones sink out of the feeds."""
     now = now or datetime.now(timezone.utc)
+    updates: list[dict[str, object]] = []
     count = 0
     for indicator in session.scalars(select(Indicator).execution_options(yield_per=CHUNK)):
-        rescore(indicator, now)
+        evidence = [Evidence(s.source, s.confidence) for s in indicator.sightings]
+        new_score = compute_score(
+            indicator.type, evidence, indicator.last_seen, indicator.bd_relevant, now
+        )
+        new_severity = severity(new_score)
+        if new_score != indicator.score or new_severity != indicator.severity:
+            updates.append({"id": indicator.id, "score": new_score, "severity": new_severity})
         count += 1
+    if updates:
+        session.execute(update(Indicator), updates)
+        session.expire_all()
     return count
 
 
